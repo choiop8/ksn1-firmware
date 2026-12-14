@@ -27,6 +27,15 @@
             #binding-cells = <1>;
         };
 
+        /* 디버깅용 상태 보고: 메모장에서 FN+I를 누르면 현재 출력(USB/BT),
+           BT 프로필 상태, 배터리, 펌웨어 빌드 시각 등을 한 줄로 타이핑함.
+           반드시 영문 입력 상태에서 누를 것. 출력 형식 설명과 구현은
+           config/src/ksn1_status_report.c 참고. */
+        status_report: status_report {
+            compatible = "ksn,behavior-status-report";
+            #binding-cells = <0>;
+        };
+
         inc_dec_bl: inc_dec_bl {
             compatible = "zmk,behavior-sensor-rotate";
             #sensor-binding-cells = <0>;
@@ -158,7 +167,7 @@
             bindings = <
                 &trans          &trans          &studio_unlock  &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &bt BT_CLR
                 &trans          &trans          &trans          &trans          &trans          &bt BT_SEL 0    &bt BT_SEL 1    &bt BT_SEL 2    &bt BT_SEL 3    &bt BT_SEL 4    &out OUT_TOG    &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans
-                &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans
+                &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &status_report  &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans
                 &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans
                 &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans
                 &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &trans          &tog 1          &trans          &trans          &trans          &trans

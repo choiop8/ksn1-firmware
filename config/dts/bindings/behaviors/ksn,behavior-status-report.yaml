@@ -1,0 +1,5 @@
+# 상태 보고 behavior - 누르면 현재 키보드 상태를 한 줄로 타이핑함.
+# 구현과 출력 형식 설명: config/src/ksn1_status_report.c
+description: Type a one-line keyboard status report (output, BT profiles, battery, etc.)
+compatible: "ksn,behavior-status-report"
+include: zero_param.yaml

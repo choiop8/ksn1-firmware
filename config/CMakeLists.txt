@@ -19,3 +19,7 @@ target_sources(app PRIVATE src/ksn1_word_flip.c)
 # USB를 PC에 꽂으면 출력(BT/USB)을 자동으로 USB로 전환 - config/src/ksn1_usb_auto_output.c
 # 참고. central(오른쪽)에서만 동작하고 다른 빌드에서는 빈 번역 단위가 됨.
 target_sources(app PRIVATE src/ksn1_usb_auto_output.c)
+
+# 디버깅용 상태 보고 behavior (&status_report, FN+I) - config/src/ksn1_status_report.c
+# 참고. central(오른쪽)에서만 동작하고 다른 빌드에서는 빈 번역 단위가 됨.
+target_sources(app PRIVATE src/ksn1_status_report.c)
