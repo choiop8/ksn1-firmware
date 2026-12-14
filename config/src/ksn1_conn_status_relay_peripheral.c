@@ -18,6 +18,28 @@
  *              KSN1_PROFILE_MIN_CYCLES full cycles before settling solid,
  *              so a fast reconnect can't rob the user of the readout.
  *
+ * 출력(USB/BT) 표시 (2026-12 추가)
+ * --------------------------------
+ * 오른쪽 하프에는 LED가 없어서 "지금 키 입력이 USB로 나가는지 BT로
+ * 나가는지"를 볼 방법이 없었음. central이 보내는 [2]번 바이트(현재 출력,
+ * ksn1_conn_status_relay.h 참고)를 받아 이 LED 하나로 같이 보여줌:
+ *
+ *   연결 안 됨       : 짧게 (프로필 번호+1)번 깜빡 -> 쉬고 -> 반복 (예전과 동일)
+ *   BT로 연결        : 짧게 프로필 번호만큼 깜빡이는 걸 몇 번 보여준 뒤
+ *                      "켜짐 + 3초마다 한 번 짧게 꺼짐(윙크)"
+ *   USB로 연결       : 길게 3번 깜빡인 뒤 "계속 켜짐" (윙크 없음)
+ *   (예전 오른쪽 펌웨어라 출력 정보가 안 오면: 예전처럼 계속 켜짐)
+ *
+ * 즉 평소에 LED가 가만히 켜져 있으면 USB, 3초마다 깜빡 꺼지면 BT.
+ * FN+6으로 바꾸거나 USB를 꽂고 뽑으면 위 읽기 패턴이 다시 재생됨.
+ *
+ * 절전(deep sleep) 대응 (2026-12 추가)
+ * ------------------------------------
+ * nRF52840은 deep sleep(System OFF) 중에도 GPIO 출력 상태를 그대로
+ * 유지함. LED가 켜진 채로 잠들면 자는 동안 계속 켜져 배터리를 먹으므로,
+ * ZMK가 잠들기 직전에 보내는 ZMK_ACTIVITY_SLEEP 이벤트를 받아 LED를 끄고
+ * 깜빡임 작업도 멈춤. 깨어날 때는 칩이 리셋되면서 처음부터 다시 시작함.
+ *
  * WHY THIS NEEDS ITS OWN GATT SERVICE
  * ------------------------------------
  * ZMK's only built-in central->peripheral data channel is HID indicators
@@ -37,7 +59,8 @@
  * private UUIDs, see ksn1_conn_status_relay.h) directly on top of the SAME
  * BLE connection the two halves already use for ZMK's split protocol.
  * ksn1_conn_status_relay_central.c (built only on ksn_1_right) writes a
- * 2-byte payload ([0]=host connected, [1]=active BLE profile index) to
+ * 3-byte payload ([0]=host connected, [1]=active BLE profile index,
+ * [2]=current output USB/BT - added 2026-12, see above) to
  * this characteristic whenever either value changes (plus a periodic
  * resend regardless, for self-healing - see KSN1_RESEND_TICKS there).
  * This file receives those bytes and drives the LED accordingly.
@@ -59,6 +82,9 @@
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/logging/log.h>
+
+#include <zmk/event_manager.h>
+#include <zmk/events/activity_state_changed.h>
 
 #include "ksn1_conn_status_relay.h"
 
@@ -89,12 +115,34 @@ LOG_MODULE_REGISTER(ksn1_conn_status_relay_peripheral, CONFIG_ZMK_LOG_LEVEL);
 #define KSN1_PROFILE_CYCLE_PAUSE_MS 700
 #define KSN1_PROFILE_MIN_CYCLES 5
 
+/* USB 연결 읽기 패턴: 길게 3번 깜빡(켜짐 600ms / 꺼짐 300ms) 한 사이클만
+ * 보여주고 계속 켜짐으로 전환. 프로필 깜빡임(150ms)과 길이가 확연히
+ * 달라서 헷갈리지 않음. */
+#define KSN1_USB_BLINK_ON_MS 600
+#define KSN1_USB_BLINK_OFF_MS 300
+#define KSN1_USB_PULSES 3
+#define KSN1_USB_MIN_CYCLES 1
+
+/* BT 연결 상태 유지 표시: 켜져 있다가 WINK_PERIOD_MS마다 WINK_OFF_MS
+ * 동안만 꺼짐. 꺼지는 시간이 짧아 거슬리지 않으면서도, USB(계속 켜짐)와
+ * 구분됨. */
+#define KSN1_BT_WINK_PERIOD_MS 3000
+#define KSN1_BT_WINK_OFF_MS 150
+
 #define LED_GPIO_NODE_ID DT_COMPAT_GET_ANY_STATUS_OKAY(gpio_leds)
 
 static const struct device *led_dev = DEVICE_DT_GET(LED_GPIO_NODE_ID);
 static const uint8_t status_led_idx = DT_NODE_CHILD_IDX(DT_ALIAS(status_led));
 
 static bool host_connected;
+/* central이 알려준 현재 출력 (KSN1_OUTPUT_*). 2바이트만 오면 UNKNOWN. */
+static uint8_t current_output = KSN1_OUTPUT_UNKNOWN;
+/* 지금 재생 중인 읽기 패턴 종류. 이 값이 바뀔 때만 패턴을 처음부터
+ * 다시 시작함 (아래 cycle_kind_for() 참고). */
+enum cycle_kind { CYCLE_PROFILE, CYCLE_USB };
+static enum cycle_kind current_kind = CYCLE_PROFILE;
+/* 잠들기 직전에 true가 되어 이후의 모든 LED 갱신을 막음. */
+static bool going_to_sleep;
 static bool ever_heard_from_central;
 static bool have_applied_once;
 static bool led_phys_on;
@@ -110,6 +158,9 @@ static bool settled_solid;    /* true once MIN_CYCLES was met and we've gone sol
 static struct k_work_delayable blink_work;
 
 static void set_led(bool on) {
+    if (going_to_sleep) {
+        on = false; /* 잠드는 중엔 무조건 끔 - 위 "절전 대응" 주석 참고 */
+    }
     led_phys_on = on;
     if (on) {
         led_on(led_dev, status_led_idx);
@@ -118,16 +169,74 @@ static void set_led(bool on) {
     }
 }
 
+/* 연결/출력 상태에 맞는 읽기 패턴 종류: USB로 연결돼 있으면 USB 패턴,
+ * 그 외(BT 연결, 연결 없음, 출력 정보 없음)는 기존 프로필 번호 패턴. */
+static enum cycle_kind cycle_kind_for(bool connected, uint8_t output) {
+    return (connected && output == KSN1_OUTPUT_USB) ? CYCLE_USB : CYCLE_PROFILE;
+}
+
+static uint16_t cycle_on_ms(void) {
+    return current_kind == CYCLE_USB ? KSN1_USB_BLINK_ON_MS : KSN1_PROFILE_BLINK_ON_MS;
+}
+
+static uint16_t cycle_off_ms(void) {
+    return current_kind == CYCLE_USB ? KSN1_USB_BLINK_OFF_MS : KSN1_PROFILE_BLINK_OFF_MS;
+}
+
+/* 한 사이클의 깜빡임 횟수. 프로필 패턴은 (프로필 번호 + 1)번이라
+ * 프로필 0도 한 번은 깜빡임. */
+static uint8_t cycle_pulses(void) {
+    return current_kind == CYCLE_USB ? KSN1_USB_PULSES : (uint8_t)(current_profile + 1);
+}
+
+static uint8_t cycle_min_cycles(void) {
+    return current_kind == CYCLE_USB ? KSN1_USB_MIN_CYCLES : KSN1_PROFILE_MIN_CYCLES;
+}
+
+/* 읽기 패턴이 끝나고 "연결됨" 상태로 자리잡았을 때의 표시.
+ * BT면 윙크(켜짐 + 주기적으로 짧게 꺼짐), 그 외(USB, 출력 정보 없음)는
+ * 계속 켜짐. */
+static void show_settled(void) {
+    set_led(true);
+    if (current_output == KSN1_OUTPUT_BLE) {
+        k_work_reschedule(&blink_work, K_MSEC(KSN1_BT_WINK_PERIOD_MS));
+    } else {
+        k_work_cancel_delayable(&blink_work);
+    }
+}
+
 static void start_cycle(void) {
     blink_index = 0;
     blink_on_phase = true;
     in_pause = false;
     set_led(true);
-    k_work_reschedule(&blink_work, K_MSEC(KSN1_PROFILE_BLINK_ON_MS));
+    k_work_reschedule(&blink_work, K_MSEC(cycle_on_ms()));
 }
 
 static void blink_work_handler(struct k_work *work) {
     ARG_UNUSED(work);
+
+    if (going_to_sleep) {
+        return; /* 잠드는 중 - 더 이상 아무것도 다시 예약하지 않음 */
+    }
+
+    if (settled_solid) {
+        /* 연결 상태로 자리잡은 뒤에 이 작업이 돈다는 건 BT 윙크 중이라는
+         * 뜻 (USB/UNKNOWN은 show_settled()에서 작업을 취소함).
+         * 켜져 있으면 잠깐 끄고, 꺼져 있으면 다시 켜고 다음 윙크까지 대기. */
+        if (current_output != KSN1_OUTPUT_BLE) {
+            set_led(true);
+            return;
+        }
+        if (led_phys_on) {
+            set_led(false);
+            k_work_reschedule(&blink_work, K_MSEC(KSN1_BT_WINK_OFF_MS));
+        } else {
+            set_led(true);
+            k_work_reschedule(&blink_work, K_MSEC(KSN1_BT_WINK_PERIOD_MS));
+        }
+        return;
+    }
 
     if (!ever_heard_from_central) {
         /* Delivery-path diagnostic flicker - see KSN1_CONN_STATUS_SILENT_MS. */
@@ -141,10 +250,10 @@ static void blink_work_handler(struct k_work *work) {
          * allowed to settle solid - never mid-pulse, so a connect event
          * arriving mid-blink can't cut a pulse short and make it
          * unreadable. */
-        if (host_connected && cycles_played >= KSN1_PROFILE_MIN_CYCLES) {
+        if (host_connected && cycles_played >= cycle_min_cycles()) {
             settled_solid = true;
-            set_led(true);
-            return; /* steady on - nothing left to reschedule */
+            show_settled(); /* 계속 켜짐(USB) 또는 윙크(BT) */
+            return;
         }
         start_cycle();
         return;
@@ -153,14 +262,14 @@ static void blink_work_handler(struct k_work *work) {
     if (blink_on_phase) {
         set_led(false);
         blink_on_phase = false;
-        k_work_reschedule(&blink_work, K_MSEC(KSN1_PROFILE_BLINK_OFF_MS));
+        k_work_reschedule(&blink_work, K_MSEC(cycle_off_ms()));
         return;
     }
 
-    /* Finished one full pulse (on+off). One cycle = (current_profile + 1)
-     * pulses, so profile 0 still blinks once instead of looking like "no
-     * signal". */
-    if (++blink_index >= (uint8_t)(current_profile + 1)) {
+    /* Finished one full pulse (on+off). One cycle = cycle_pulses() pulses
+     * ((current_profile + 1) for the profile readout, so profile 0 still
+     * blinks once instead of looking like "no signal"). */
+    if (++blink_index >= cycle_pulses()) {
         cycles_played++;
         in_pause = true;
         set_led(false);
@@ -170,21 +279,31 @@ static void blink_work_handler(struct k_work *work) {
 
     blink_on_phase = true;
     set_led(true);
-    k_work_reschedule(&blink_work, K_MSEC(KSN1_PROFILE_BLINK_ON_MS));
+    k_work_reschedule(&blink_work, K_MSEC(cycle_on_ms()));
 }
 
-static void apply_state(bool connected, uint8_t profile) {
-    bool profile_changed = (profile != current_profile);
+static void apply_state(bool connected, uint8_t profile, uint8_t output) {
+    enum cycle_kind new_kind = cycle_kind_for(connected, output);
+    /* 출력이 USB<->BT로 바뀌었거나(FN+6, 케이블 꽂기/뽑기) 연결이 생기고
+     * 끊기면서 패턴 종류가 바뀌면 새 패턴을 처음부터 보여줌. */
+    bool kind_changed = (new_kind != current_kind);
+    /* USB로 쓰는 중에 BT 프로필만 바꾼 건 출력과 상관없으므로 무시 */
+    bool profile_changed = (profile != current_profile) && new_kind == CYCLE_PROFILE;
     /* A drop from an already-solid display is treated the same as a
      * profile switch: restart the count from zero so the next connect
      * (to the same or a different profile) always gets a full readout,
      * not just whatever cycle happened to be mid-flight. */
     bool fresh_drop = (settled_solid && !connected);
-    bool force_restart = !have_applied_once || profile_changed || fresh_drop;
+    /* 이미 자리잡은 상태에서 출력만 BT<->UNKNOWN 등으로 바뀐 경우는
+     * 패턴 종류가 같아도 윙크/계속 켜짐 표시를 갱신해야 함 */
+    bool settled_output_changed = settled_solid && output != current_output;
+    bool force_restart = !have_applied_once || profile_changed || fresh_drop || kind_changed;
 
     have_applied_once = true;
     current_profile = profile;
     host_connected = connected;
+    current_output = output;
+    current_kind = new_kind;
 
     if (force_restart) {
         cycles_played = 0;
@@ -194,8 +313,8 @@ static void apply_state(bool connected, uint8_t profile) {
         return;
     }
 
-    if (settled_solid) {
-        set_led(true);
+    if (settled_solid && settled_output_changed) {
+        show_settled();
     }
     /* Otherwise a cycle is already running (or about to enter its pause) -
      * it picks up the latest host_connected/cycles_played on its own at
@@ -216,7 +335,10 @@ static ssize_t on_write(struct bt_conn *conn, const struct bt_gatt_attr *attr, c
     ever_heard_from_central = true;
 
     const uint8_t *bytes = buf;
-    apply_state(bytes[0] != 0, bytes[1]);
+    /* [2](현재 출력)는 2026-12에 추가됨. 예전 오른쪽 펌웨어는 2바이트만
+     * 보내므로 그땐 UNKNOWN으로 두고 예전 표시 방식(계속 켜짐)을 씀. */
+    uint8_t output = (len >= 3) ? bytes[2] : KSN1_OUTPUT_UNKNOWN;
+    apply_state(bytes[0] != 0, bytes[1], output);
     return len;
 }
 
@@ -251,6 +373,23 @@ static int ksn1_conn_status_relay_peripheral_init(void) {
 
     return 0;
 }
+
+/* 잠들기 직전 LED 끄기 - 파일 상단 "절전(deep sleep) 대응" 주석 참고.
+ * ZMK는 ZMK_ACTIVITY_SLEEP 이벤트를 보낸 직후 같은 작업 안에서
+ * sys_poweroff()를 호출하므로, 여기서 끄면 꺼진 상태로 잠듦. */
+static int status_led_sleep_listener(const zmk_event_t *eh) {
+    const struct zmk_activity_state_changed *ev = as_zmk_activity_state_changed(eh);
+    if (ev == NULL || ev->state != ZMK_ACTIVITY_SLEEP) {
+        return ZMK_EV_EVENT_BUBBLE;
+    }
+    going_to_sleep = true;
+    k_work_cancel_delayable(&blink_work);
+    set_led(false);
+    return ZMK_EV_EVENT_BUBBLE;
+}
+
+ZMK_LISTENER(ksn1_status_led_sleep, status_led_sleep_listener);
+ZMK_SUBSCRIPTION(ksn1_status_led_sleep, zmk_activity_state_changed);
 
 SYS_INIT(ksn1_conn_status_relay_peripheral_init, APPLICATION, CONFIG_APPLICATION_INIT_PRIORITY);
 
