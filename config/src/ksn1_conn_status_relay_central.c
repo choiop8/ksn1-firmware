@@ -4,7 +4,8 @@
  * Every KSN1_POLL_MS, checks whether this half (currently ksn_1_right,
  * the split central) has an active connection to a PC/host, and which BLE
  * profile is currently selected (zmk_ble_active_profile_index()) - and
- * writes both as a 2-byte payload ([0]=connected, [1]=profile index) to
+ * writes them as a 3-byte payload ([0]=connected, [1]=profile index,
+ * [2]=current output: 0=none, 1=USB, 2=BT - see "OUTPUT BYTE" below) to
  * the custom GATT characteristic the peripheral (left half) exposes for
  * this, whenever either value changes (or periodically regardless, see
  * KSN1_RESEND_TICKS). The peripheral uses byte [1] to blink out the
@@ -24,6 +25,17 @@
  * bt_conn_get_info()->role tells these apart without touching any
  * ZMK-internal split state: BT_CONN_ROLE_CENTRAL only ever matches
  * connection #2.
+ *
+ * OUTPUT BYTE (2026-12 추가)
+ * ---------------------------
+ * [2]는 지금 키 입력이 실제로 나가는 출력(USB인지 BT인지)을 알려줌.
+ * 오른쪽 하프에는 LED가 없어서, 왼쪽 status_led로 출력 상태를 보여주기
+ * 위해 추가함 (표시 방식은 ksn1_conn_status_relay_peripheral.c 참고).
+ * 값은 ZMK의 enum zmk_transport(NONE=0, USB=1, BLE=2)를 그대로 쓰지 않고
+ * 아래 KSN1_OUTPUT_* 상수로 명시적으로 변환해서 보냄 - ZMK가 나중에 enum
+ * 값을 바꿔도 좌우 프로토콜이 깨지지 않게 하기 위함.
+ * 하위 호환: 예전 왼쪽 펌웨어는 [0],[1]만 읽고 [2]는 무시하므로, 오른쪽만
+ * 먼저 새로 플래시해도 기존처럼 동작함.
  *
  * Only builds on the central (currently ksn_1_right).
  *
@@ -104,6 +116,7 @@ static bool discovery_done;
 static bool have_sent;
 static bool last_sent_state;
 static uint8_t last_sent_profile;
+static uint8_t last_sent_output;
 static uint8_t resend_ticks;
 
 static struct bt_gatt_discover_params discover_params;
@@ -270,12 +283,51 @@ static void refresh_peripheral_conn(void) {
     }
 }
 
-static void send_state(bool connected, uint8_t profile) {
+/* "PC에 연결됨"을 판단 (2026-12-15 변경).
+ *
+ * 예전엔 zmk_endpoint_is_connected()만 봤는데, BT는 이 값이 "무선 링크가
+ * 붙어 있다"는 뜻일 뿐임. 링크는 붙었지만 PC와 암호화(보안) 단계가 끝나지
+ * 않으면 ZMK의 HID(키 입력) 데이터는 암호화가 필수라 PC에 전달되지 않음.
+ * 2026-12-15 사용자 제보("왼쪽 LED는 BT 연결됨(윙크)인데 실제론 입력이
+ * 안 됨")가 이 경우였을 수 있어서, BT는 보안 레벨 L2(암호화) 이상까지
+ * 확인된 경우에만 연결됨으로 보고함. 그래야 LED가 실제로 타이핑이 되는지를
+ * 정직하게 보여줌. USB는 기존처럼 그대로. */
+static bool host_really_connected(void) {
+    if (!zmk_endpoint_is_connected()) {
+        return false;
+    }
+    if (zmk_endpoint_get_selected().transport != ZMK_TRANSPORT_BLE) {
+        return true;
+    }
+    struct bt_conn *conn = zmk_ble_active_profile_conn();
+    if (conn == NULL) {
+        return false;
+    }
+    bool encrypted = bt_conn_get_security(conn) >= BT_SECURITY_L2;
+    /* zmk_ble_active_profile_conn()은 참조(ref)를 하나 늘려서 돌려주므로
+     * 다 쓰면 반드시 놓아줘야 함 (안 그러면 연결 객체가 해제되지 않음) */
+    bt_conn_unref(conn);
+    return encrypted;
+}
+
+/* 현재 실제로 선택된 출력을 좌우 프로토콜 값으로 변환 (OUTPUT BYTE 참고) */
+static uint8_t current_output(void) {
+    switch (zmk_endpoint_get_selected().transport) {
+    case ZMK_TRANSPORT_USB:
+        return KSN1_OUTPUT_USB;
+    case ZMK_TRANSPORT_BLE:
+        return KSN1_OUTPUT_BLE;
+    default:
+        return KSN1_OUTPUT_NONE;
+    }
+}
+
+static void send_state(bool connected, uint8_t profile, uint8_t output) {
     if (!peripheral_conn || !discovery_done || char_value_handle == 0) {
         return;
     }
 
-    uint8_t val[2] = {connected ? 1 : 0, profile};
+    uint8_t val[3] = {connected ? 1 : 0, profile, output};
     int err = bt_gatt_write_without_response(peripheral_conn, char_value_handle, val,
                                               sizeof(val), false);
     if (err) {
@@ -284,6 +336,7 @@ static void send_state(bool connected, uint8_t profile) {
     }
     last_sent_state = connected;
     last_sent_profile = profile;
+    last_sent_output = output;
     have_sent = true;
 }
 
@@ -302,13 +355,14 @@ static void poll_work_handler(struct k_work *work) {
         start_discovery(peripheral_conn);
     }
 
-    bool connected = zmk_endpoint_is_connected();
+    bool connected = host_really_connected();
     uint8_t profile = (uint8_t)zmk_ble_active_profile_index();
+    uint8_t output = current_output();
 
     if (!have_sent || connected != last_sent_state || profile != last_sent_profile ||
-        ++resend_ticks >= KSN1_RESEND_TICKS) {
+        output != last_sent_output || ++resend_ticks >= KSN1_RESEND_TICKS) {
         resend_ticks = 0;
-        send_state(connected, profile);
+        send_state(connected, profile, output);
     }
 
     k_work_reschedule(&poll_work, K_MSEC(KSN1_POLL_MS));

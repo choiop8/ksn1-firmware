@@ -37,6 +37,7 @@
 
 #include <zmk/event_manager.h>
 #include <zmk/events/hid_indicators_changed.h>
+#include <zmk/events/activity_state_changed.h>
 #include <zmk/hid_indicators_types.h>
 #include <dt-bindings/zmk/hid_indicators.h>
 
@@ -63,5 +64,20 @@ static int caps_lock_led_listener(const zmk_event_t *eh) {
 
 ZMK_LISTENER(caps_lock_led, caps_lock_led_listener);
 ZMK_SUBSCRIPTION(caps_lock_led, zmk_hid_indicators_changed);
+
+/* 절전(deep sleep) 직전에 캡스락 LED 끄기 (2026-12 추가).
+ * nRF52840은 잠든 동안에도 GPIO 출력 상태를 유지하므로, 캡스락이 켜진
+ * 채로 잠들면 LED가 자는 내내 켜져 배터리를 소모함. 깨어나면 칩이
+ * 리셋되고, PC가 캡스락 상태를 다시 보내주면 그때 다시 켜짐. */
+static int caps_lock_led_sleep_listener(const zmk_event_t *eh) {
+    const struct zmk_activity_state_changed *ev = as_zmk_activity_state_changed(eh);
+    if (ev != NULL && ev->state == ZMK_ACTIVITY_SLEEP) {
+        led_off(led_dev, caps_lock_led_idx);
+    }
+    return ZMK_EV_EVENT_BUBBLE;
+}
+
+ZMK_LISTENER(caps_lock_led_sleep, caps_lock_led_sleep_listener);
+ZMK_SUBSCRIPTION(caps_lock_led_sleep, zmk_activity_state_changed);
 
 #endif /* !CONFIG_ZMK_SPLIT_ROLE_CENTRAL && caps_lock_led alias exists */
