@@ -13,12 +13,20 @@
  *            출력이 연결돼 있지 않아 다른 쪽으로 대신 나가는 중이라는 뜻
  *   usb      USB 상태: none=안 꽂힘, power=전원만(충전), hid=PC가 키보드로 인식
  *   bt       지금 선택된 블루투스 프로필 번호 (FN+1..5와 같은 1~5 번호)
+ *   sec      지금 프로필의 BT 보안 레벨 (2026-12-15 추가). 1=링크만 붙고
+ *            암호화 안 됨 -> 키 입력이 PC에 전달 안 됨, 2 이상=정상,
+ *            -=연결 없음
  *   profiles 프로필별 상태: c=연결됨, p=페어링은 돼 있지만 지금 연결 안 됨,
  *            -=비어 있음(페어링 안 됨)
  *   split    왼쪽 하프와의 연결: ok / lost
  *   bat      배터리 %: r=오른쪽, l=왼쪽 (l?=아직 못 받아옴)
  *   mac      Mac 레이어(FN+tog 1) 켜짐 여부
  *   up       오른쪽 하프가 켜진 뒤(또는 절전에서 깨어난 뒤) 지난 시간(분)
+ *   boot     오른쪽 하프가 마지막으로 왜 시작됐는지 (2026-12-15 추가):
+ *            wake=절전에서 깨어남, power=전원 켬, pin=리셋 버튼,
+ *            soft=소프트웨어 재시작(펌웨어 업데이트 등), wdt=멈춤 감지 후
+ *            강제 재시작, lockup=펌웨어 오류로 멈춰서 재시작. 여러 개면 '.'로
+ *            이어 붙임. wdt/lockup이 보이면 펌웨어 버그로 재시작한 것.
  *   build    이 펌웨어가 빌드된 시각 (UTC) - 어떤 펌웨어가 올라가 있는지 확인용
  *
  * 왜 소문자/숫자/몇몇 기호만 쓰나: Shift가 필요한 글자(대문자, ':' 등)를
@@ -62,6 +70,8 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #include <zmk/ble.h>
 #include <zmk/keymap.h>
 #include <zmk/battery.h>
+#include <zephyr/drivers/hwinfo.h>
+#include <zephyr/init.h>
 #if IS_ENABLED(CONFIG_ZMK_USB)
 #include <zmk/usb.h>
 #endif
@@ -76,10 +86,25 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 /* 문자열 최대 길이. 글자당 큐 2칸 + 마지막 Enter 2칸이 들어가야 하므로
  * CONFIG_ZMK_BEHAVIORS_QUEUE_SIZE(ksn_1_right.conf)를 이 값*2보다 크게
  * 유지할 것. */
-#define STATUS_MAX_LEN 190
+#define STATUS_MAX_LEN 220
 
 /* Mac 레이어 번호 - ksn_1.keymap의 mac_layer (레이어 순서 주석 참고) */
 #define STATUS_MAC_LAYER 1
+
+/* 부팅 시 한 번 읽어 둔 재시작 이유 (hwinfo). 읽은 뒤 바로 지워야 다음
+ * 재시작 때 이번 이유가 섞이지 않음 (nRF의 RESETREAS 레지스터는 지우기
+ * 전까지 이유가 누적됨). */
+static uint32_t boot_cause;
+
+static int status_report_read_boot_cause(void) {
+    if (hwinfo_get_reset_cause(&boot_cause) != 0) {
+        boot_cause = 0;
+    }
+    hwinfo_clear_reset_cause();
+    return 0;
+}
+
+SYS_INIT(status_report_read_boot_cause, APPLICATION, CONFIG_APPLICATION_INIT_PRIORITY);
 
 static void queue_tap(struct zmk_behavior_binding_event *event, uint32_t keycode) {
     struct zmk_behavior_binding binding = {
@@ -187,7 +212,19 @@ static size_t build_report(char *buf, size_t len) {
            transport_str(zmk_endpoint_get_preferred_transport()), usb_str());
 
     /* 사용자에게 익숙한 FN+1..5 번호에 맞춰 1부터 표시 */
-    APPEND(" bt=%d profiles", zmk_ble_active_profile_index() + 1);
+    APPEND(" bt=%d", zmk_ble_active_profile_index() + 1);
+
+    /* 지금 프로필의 보안 레벨 - 위 sec 설명 참고. zmk_ble_active_profile_conn()은
+     * 참조를 늘려서 돌려주므로 다 쓰면 unref 필수. */
+    struct bt_conn *active = zmk_ble_active_profile_conn();
+    if (active != NULL) {
+        APPEND(" sec=%d", (int)bt_conn_get_security(active));
+        bt_conn_unref(active);
+    } else {
+        APPEND(" sec=-");
+    }
+
+    APPEND(" profiles");
     for (uint8_t i = 0; i < ZMK_BLE_PROFILE_COUNT; i++) {
         char state = zmk_ble_profile_is_connected(i) ? 'c' : (zmk_ble_profile_is_open(i) ? '-' : 'p');
         APPEND(" %d%c", i + 1, state);
@@ -210,6 +247,27 @@ static size_t build_report(char *buf, size_t len) {
     APPEND(" mac=%s", zmk_keymap_layer_active(STATUS_MAC_LAYER) ? "on" : "off");
     /* %lld는 Zephyr 최소 printf 설정에서 지원이 안 될 수 있어 int로 변환 */
     APPEND(" up=%dm", (int)(k_uptime_get() / 60000));
+
+    /* 재시작 이유 - 위 boot 설명 참고 */
+    static const struct {
+        uint32_t bit;
+        const char *name;
+    } causes[] = {
+        {RESET_LOW_POWER_WAKE, "wake"}, {RESET_POR, "power"},       {RESET_PIN, "pin"},
+        {RESET_SOFTWARE, "soft"},       {RESET_WATCHDOG, "wdt"},    {RESET_CPU_LOCKUP, "lockup"},
+        {RESET_BROWNOUT, "brownout"},   {RESET_DEBUG, "debug"},
+    };
+    APPEND(" boot=");
+    bool any = false;
+    for (size_t i = 0; i < ARRAY_SIZE(causes); i++) {
+        if (boot_cause & causes[i].bit) {
+            APPEND("%s%s", any ? "." : "", causes[i].name);
+            any = true;
+        }
+    }
+    if (!any) {
+        APPEND("power"); /* 이유 비트가 없으면 보통 최초 전원 투입 */
+    }
 
     char build[24];
     build_str(build, sizeof(build));

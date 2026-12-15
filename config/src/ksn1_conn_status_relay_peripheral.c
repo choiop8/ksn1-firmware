@@ -30,8 +30,20 @@
  *   USB로 연결       : 길게 3번 깜빡인 뒤 "계속 켜짐" (윙크 없음)
  *   (예전 오른쪽 펌웨어라 출력 정보가 안 오면: 예전처럼 계속 켜짐)
  *
+ *   오른쪽과 연락 끊김: 아주 짧게 2번 깜빡 -> 1.5초 쉬고 -> 반복
+ *                      (2026-12-15 추가, 아래 "오래된 상태" 참고)
+ *
  * 즉 평소에 LED가 가만히 켜져 있으면 USB, 3초마다 깜빡 꺼지면 BT.
  * FN+6으로 바꾸거나 USB를 꽂고 뽑으면 위 읽기 패턴이 다시 재생됨.
+ *
+ * 오래된 상태 표시 방지 (2026-12-15 추가)
+ * ---------------------------------------
+ * 예전엔 오른쪽이 잠들거나 꺼져서 좌우 연결이 끊겨도, 왼쪽은 마지막으로
+ * 받은 상태("BT 연결됨" 윙크)를 그대로 계속 보여줬음. 2026-12-15 제보
+ * ("왼쪽은 3초마다 윙크하는데 BT 입력이 안 됨")에서 이 때문에 실제 상태를
+ * 알 수 없었음. central은 상태가 안 바뀌어도 2초마다 다시 보내주므로
+ * (KSN1_RESEND_TICKS), KSN1_STALE_MS 동안 아무것도 안 오면 "오른쪽과 연락
+ * 끊김" 패턴으로 바꿈. 다시 받기 시작하면 바로 정상 표시로 돌아옴.
  *
  * 절전(deep sleep) 대응 (2026-12 추가)
  * ------------------------------------
@@ -129,6 +141,18 @@ LOG_MODULE_REGISTER(ksn1_conn_status_relay_peripheral, CONFIG_ZMK_LOG_LEVEL);
 #define KSN1_BT_WINK_PERIOD_MS 3000
 #define KSN1_BT_WINK_OFF_MS 150
 
+/* 오른쪽과 연락 끊김 패턴: 아주 짧게 2번(60ms 켜짐/120ms 꺼짐) 깜빡이고
+ * 1.5초 쉼. 다른 어떤 패턴과도 리듬이 달라 구분됨. */
+#define KSN1_LOST_BLINK_ON_MS 60
+#define KSN1_LOST_BLINK_OFF_MS 120
+#define KSN1_LOST_PULSES 2
+#define KSN1_LOST_PAUSE_MS 1500
+
+/* central은 2초마다 상태를 다시 보내므로, 이만큼(약 3번 연속 놓침) 아무것도
+ * 안 오면 오른쪽과 연락이 끊긴 것으로 판단. STALE_CHECK_MS마다 확인. */
+#define KSN1_STALE_MS 7000
+#define KSN1_STALE_CHECK_MS 1000
+
 #define LED_GPIO_NODE_ID DT_COMPAT_GET_ANY_STATUS_OKAY(gpio_leds)
 
 static const struct device *led_dev = DEVICE_DT_GET(LED_GPIO_NODE_ID);
@@ -139,7 +163,12 @@ static bool host_connected;
 static uint8_t current_output = KSN1_OUTPUT_UNKNOWN;
 /* 지금 재생 중인 읽기 패턴 종류. 이 값이 바뀔 때만 패턴을 처음부터
  * 다시 시작함 (아래 cycle_kind_for() 참고). */
-enum cycle_kind { CYCLE_PROFILE, CYCLE_USB };
+enum cycle_kind { CYCLE_PROFILE, CYCLE_USB, CYCLE_LOST };
+/* 마지막으로 central에게서 상태를 받은 시각, 그리고 지금 "연락 끊김"
+ * 상태인지 - 위 "오래된 상태 표시 방지" 주석 참고 */
+static int64_t last_write_ms;
+static bool split_lost;
+static struct k_work_delayable stale_work;
 static enum cycle_kind current_kind = CYCLE_PROFILE;
 /* 잠들기 직전에 true가 되어 이후의 모든 LED 갱신을 막음. */
 static bool going_to_sleep;
@@ -172,21 +201,49 @@ static void set_led(bool on) {
 /* 연결/출력 상태에 맞는 읽기 패턴 종류: USB로 연결돼 있으면 USB 패턴,
  * 그 외(BT 연결, 연결 없음, 출력 정보 없음)는 기존 프로필 번호 패턴. */
 static enum cycle_kind cycle_kind_for(bool connected, uint8_t output) {
+    if (split_lost) {
+        return CYCLE_LOST;
+    }
     return (connected && output == KSN1_OUTPUT_USB) ? CYCLE_USB : CYCLE_PROFILE;
 }
 
 static uint16_t cycle_on_ms(void) {
-    return current_kind == CYCLE_USB ? KSN1_USB_BLINK_ON_MS : KSN1_PROFILE_BLINK_ON_MS;
+    switch (current_kind) {
+    case CYCLE_USB:
+        return KSN1_USB_BLINK_ON_MS;
+    case CYCLE_LOST:
+        return KSN1_LOST_BLINK_ON_MS;
+    default:
+        return KSN1_PROFILE_BLINK_ON_MS;
+    }
 }
 
 static uint16_t cycle_off_ms(void) {
-    return current_kind == CYCLE_USB ? KSN1_USB_BLINK_OFF_MS : KSN1_PROFILE_BLINK_OFF_MS;
+    switch (current_kind) {
+    case CYCLE_USB:
+        return KSN1_USB_BLINK_OFF_MS;
+    case CYCLE_LOST:
+        return KSN1_LOST_BLINK_OFF_MS;
+    default:
+        return KSN1_PROFILE_BLINK_OFF_MS;
+    }
+}
+
+static uint16_t cycle_pause_ms(void) {
+    return current_kind == CYCLE_LOST ? KSN1_LOST_PAUSE_MS : KSN1_PROFILE_CYCLE_PAUSE_MS;
 }
 
 /* 한 사이클의 깜빡임 횟수. 프로필 패턴은 (프로필 번호 + 1)번이라
  * 프로필 0도 한 번은 깜빡임. */
 static uint8_t cycle_pulses(void) {
-    return current_kind == CYCLE_USB ? KSN1_USB_PULSES : (uint8_t)(current_profile + 1);
+    switch (current_kind) {
+    case CYCLE_USB:
+        return KSN1_USB_PULSES;
+    case CYCLE_LOST:
+        return KSN1_LOST_PULSES;
+    default:
+        return (uint8_t)(current_profile + 1);
+    }
 }
 
 static uint8_t cycle_min_cycles(void) {
@@ -273,7 +330,7 @@ static void blink_work_handler(struct k_work *work) {
         cycles_played++;
         in_pause = true;
         set_led(false);
-        k_work_reschedule(&blink_work, K_MSEC(KSN1_PROFILE_CYCLE_PAUSE_MS));
+        k_work_reschedule(&blink_work, K_MSEC(cycle_pause_ms()));
         return;
     }
 
@@ -333,6 +390,10 @@ static ssize_t on_write(struct bt_conn *conn, const struct bt_gatt_attr *attr, c
     }
 
     ever_heard_from_central = true;
+    last_write_ms = k_uptime_get();
+    /* 연락 끊김 상태였다면 해제 - 아래 apply_state()에서 패턴 종류가
+     * CYCLE_LOST에서 바뀌므로 새 상태 표시가 처음부터 다시 시작됨 */
+    split_lost = false;
 
     const uint8_t *bytes = buf;
     /* [2](현재 출력)는 2026-12에 추가됨. 예전 오른쪽 펌웨어는 2바이트만
@@ -360,6 +421,8 @@ BT_GATT_SERVICE_DEFINE(ksn1_conn_status_svc,
 
 static int ksn1_conn_status_relay_peripheral_init(void) {
     k_work_init_delayable(&blink_work, blink_work_handler);
+    k_work_init_delayable(&stale_work, stale_work_handler);
+    k_work_reschedule(&stale_work, K_MSEC(KSN1_STALE_CHECK_MS));
 
     /* Assume "not connected" (blinking) until the central actually tells
      * us otherwise - matches reality on cold boot, before the split link
@@ -374,6 +437,24 @@ static int ksn1_conn_status_relay_peripheral_init(void) {
     return 0;
 }
 
+/* 연락 끊김 감시 - 파일 상단 "오래된 상태 표시 방지" 주석 참고.
+ * 한 번이라도 상태를 받은 뒤에만 동작함 (받기 전엔 기존의 빠른 진단
+ * 깜빡임이 이미 "아무것도 못 받음"을 보여주고 있음). */
+static void stale_work_handler(struct k_work *work) {
+    ARG_UNUSED(work);
+    if (going_to_sleep) {
+        return;
+    }
+    if (ever_heard_from_central && !split_lost &&
+        (k_uptime_get() - last_write_ms) > KSN1_STALE_MS) {
+        LOG_WRN("ksn1_conn_status: nothing from central for %dms -> split lost", KSN1_STALE_MS);
+        split_lost = true;
+        /* 호스트 연결도 모르는 상태로 취급 (연결됨으로 자리잡지 않게) */
+        apply_state(false, current_profile, KSN1_OUTPUT_NONE);
+    }
+    k_work_reschedule(&stale_work, K_MSEC(KSN1_STALE_CHECK_MS));
+}
+
 /* 잠들기 직전 LED 끄기 - 파일 상단 "절전(deep sleep) 대응" 주석 참고.
  * ZMK는 ZMK_ACTIVITY_SLEEP 이벤트를 보낸 직후 같은 작업 안에서
  * sys_poweroff()를 호출하므로, 여기서 끄면 꺼진 상태로 잠듦. */
@@ -384,6 +465,7 @@ static int status_led_sleep_listener(const zmk_event_t *eh) {
     }
     going_to_sleep = true;
     k_work_cancel_delayable(&blink_work);
+    k_work_cancel_delayable(&stale_work);
     set_led(false);
     return ZMK_EV_EVENT_BUBBLE;
 }
