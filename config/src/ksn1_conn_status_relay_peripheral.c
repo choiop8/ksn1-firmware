@@ -169,6 +169,7 @@ enum cycle_kind { CYCLE_PROFILE, CYCLE_USB, CYCLE_LOST };
 static int64_t last_write_ms;
 static bool split_lost;
 static struct k_work_delayable stale_work;
+static void stale_work_handler(struct k_work *work); /* 정의는 파일 아래쪽 */
 static enum cycle_kind current_kind = CYCLE_PROFILE;
 /* 잠들기 직전에 true가 되어 이후의 모든 LED 갱신을 막음. */
 static bool going_to_sleep;
